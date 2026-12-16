@@ -12,7 +12,7 @@ logging.basicConfig(level=logging.INFO)
 PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "")
 LOCATION = os.getenv("GOOGLE_CLOUD_REGION", "us-central1")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 app = FastAPI(title="MCP Zero-Trust Guard", version="2.5.0")
 if os.path.isdir("static"):
@@ -118,7 +118,7 @@ class CVEIntelResponse(BaseModel):
 
 def call_gemini_json(prompt: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
     attempts: List[Tuple[str, genai.Client, str]] = []
-    models = list(dict.fromkeys([PRIMARY_MODEL, "gemini-2.5-flash-lite", "gemini-2.0-flash-001", "gemini-2.0-flash"]))
+    models = list(dict.fromkeys([PRIMARY_MODEL, "gemini-3.5-flash-lite-lite", "gemini-2.0-flash-001", "gemini-2.0-flash"]))
     if GEMINI_API_KEY and not GEMINI_API_KEY.startswith("COLE_AQUI"):
         c_key = genai.Client(api_key=GEMINI_API_KEY)
         for m in models:
