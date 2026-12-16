@@ -1,7 +1,7 @@
-import json, logging, os, re, time
+import json, logging, os, re, time, urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
-from fastapi import FastAPI
+from fastapi import FastAPI, Header
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
@@ -9,12 +9,10 @@ from google.genai import types
 from pydantic import BaseModel
 
 logging.basicConfig(level=logging.INFO)
-PROJECT_ID = os.getenv("GOOGLE_CLOUD_PROJECT", "")
-LOCATION = os.getenv("GOOGLE_CLOUD_REGION", "us-central1")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+DEFAULT_API_KEY = os.getenv("GEMINI_API_KEY", "") or os.getenv("LLM_API_KEY", "")
 PRIMARY_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
-app = FastAPI(title="MCP Zero-Trust Guard", version="2.5.0")
+app = FastAPI(title="MCP Zero-Trust Guard", version="2.8.0")
 if os.path.isdir("static"):
     app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -116,29 +114,56 @@ class CVEIntelResponse(BaseModel):
     engine_used: str
     latency_ms: float
 
-def call_gemini_json(prompt: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
-    attempts: List[Tuple[str, genai.Client, str]] = []
-    models = list(dict.fromkeys([PRIMARY_MODEL, "gemini-3.5-flash-lite-lite", "gemini-2.0-flash-001", "gemini-2.0-flash"]))
-    if GEMINI_API_KEY and not GEMINI_API_KEY.startswith("COLE_AQUI"):
-        c_key = genai.Client(api_key=GEMINI_API_KEY)
-        for m in models:
-            attempts.append(("AI_STUDIO_KEY", c_key, m))
-    elif PROJECT_ID:
-        for loc in dict.fromkeys([LOCATION, "global"]):
-            c_vtx = genai.Client(vertexai=True, project=PROJECT_ID, location=loc)
-            for m in models:
-                attempts.append((f"VERTEX_AI_{loc}", c_vtx, m))
-    last_err = "Nenhuma chave GEMINI_API_KEY válida configurada."
-    for label, client, m in attempts:
+def call_openai_compat(endpoint: str, api_key: str, model: str, prompt: str) -> Dict[str, Any]:
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Responda estritamente em JSON válido com todos os campos preenchidos."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.15,
+        "response_format": {"type": "json_object"},
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+        return json.loads(raw["choices"][0]["message"]["content"])
+
+def call_llm_json(prompt: str, override_key: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    key = (override_key or DEFAULT_API_KEY or "").strip()
+    if not key or key.startswith("COLE_AQUI") or key.startswith("SUA_CHAVE"):
+        return None, "UNAVAILABLE", "Nenhuma chave GEMINI_API_KEY configurada no ambiente."
+
+    if key.startswith("gsk_"):
+        try:
+            return call_openai_compat("[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)", key, "llama-3.3-70b-versatile", prompt), "GROQ (llama-3.3-70b)", ""
+        except Exception as e:
+            return None, "UNAVAILABLE", f"Erro Groq: {str(e)[:120]}"
+
+    if key.startswith("ghp_") or key.startswith("github_pat_"):
+        try:
+            return call_openai_compat("[https://models.inference.ai.azure.com/chat/completions](https://models.inference.ai.azure.com/chat/completions)", key, "gpt-4o-mini", prompt), "GITHUB_MODELS (gpt-4o-mini)", ""
+        except Exception as e:
+            return None, "UNAVAILABLE", f"Erro GitHub Models: {str(e)[:120]}"
+
+    client = genai.Client(api_key=key)
+    errors = []
+    for m in list(dict.fromkeys([PRIMARY_MODEL, "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-2.5-flash"])):
         try:
             res = client.models.generate_content(
-                model=m, contents=prompt,
+                model=m,
+                contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.15),
             )
-            return json.loads(res.text), f"{label} ({m})", ""
+            return json.loads(res.text), f"GEMINI_API ({m})", ""
         except Exception as e:
-            last_err = str(e)
-    return None, "UNAVAILABLE", last_err
+            errors.append(f"{m}: {str(e)[:90]}")
+    return None, "UNAVAILABLE", " | ".join(errors[:2])
 
 def normalize_mcp(req: MCPToolCallRequest) -> Tuple[str, str, str, Dict[str, Any]]:
     if req.raw_mcp_payload is not None:
@@ -162,12 +187,11 @@ def index():
 
 @app.get("/health")
 def health():
-    has_key = bool(GEMINI_API_KEY and not GEMINI_API_KEY.startswith("COLE_AQUI"))
-    mode = "AI_STUDIO_KEY" if has_key else "VERTEX_AI_IAM"
-    return {"service": "MCP Zero-Trust Guard", "version": "2.5.0", "status": "operational", "gcp_project": PROJECT_ID or "local-standalone", "auth_mode": mode, "server_time": now_utc()}
+    k = (DEFAULT_API_KEY or "").strip()
+    return {"service": "MCP Zero-Trust Guard", "version": "2.8.0", "status": "operational", "key_configured": bool(k), "default_model": PRIMARY_MODEL, "server_time": now_utc()}
 
 @app.post("/v1/mcp/inspect", response_model=SecurityVerdict)
-def inspect(payload: MCPToolCallRequest):
+def inspect(payload: MCPToolCallRequest, x_api_key: Optional[str] = Header(default=None)):
     t0 = time.perf_counter()
     ts = now_utc()
     _, intent, tool, args = normalize_mcp(payload)
@@ -176,31 +200,32 @@ def inspect(payload: MCPToolCallRequest):
         if re.search(r["pattern"], blob, re.IGNORECASE):
             return SecurityVerdict(timestamp=ts, decision="BLOCK", risk_score=98, threat_category=r["category"], inspection_layer="L1_DETERMINISTIC_RULES", extracted_tool=tool, reason=r["reason"], mitigation=r["mitigation"], cve_analysis=CVEAnalysis(**r["cve"]), latency_ms=round((time.perf_counter() - t0) * 1000, 2))
     prompt = f"""Audite esta chamada MCP. Intenção: "{intent}" | Ferramenta: "{tool}" | Argumentos: {json.dumps(args, ensure_ascii=False)}
-Responda em JSON: {{"decision":"ALLOW" ou "BLOCK","risk_score":0-100,"threat_category":"SAFE_OPERATION" ou categoria,"reason":"diagnóstico PT","mitigation":"correção PT","cve_analysis":{{"cwe_id":"CWE ou N/A","reference_cves":["CVE"],"how_it_works":"Source -> Sink em PT","execution_anatomy":"anatomia do payload em PT","remediation_steps":"como corrigir em PT"}}}}"""
-    data, engine, err = call_gemini_json(prompt)
+Preencha TODOS os campos em JSON: {{"decision":"ALLOW" ou "BLOCK","risk_score":0-100,"threat_category":"SAFE_OPERATION" ou categoria,"reason":"diagnóstico PT","mitigation":"correção PT","cve_analysis":{{"cwe_id":"CWE ou N/A","reference_cves":["CVE"],"how_it_works":"explicação obrigatória Source -> Sink em PT","execution_anatomy":"anatomia obrigatória do payload em PT","remediation_steps":"passos obrigatórios de correção em PT"}}}}"""
+    data, engine, err = call_llm_json(prompt, x_api_key)
     if not data:
-        return SecurityVerdict(timestamp=ts, decision="BLOCK", risk_score=85, threat_category="FAIL_CLOSED", inspection_layer="FAIL_CLOSED_GUARD", extracted_tool=tool, reason=f"Erro L2 ({err[:100]}). Bloqueio Fail-Closed.", mitigation="Configurar GEMINI_API_KEY válida.", cve_analysis=CVEAnalysis(cwe_id="CWE-636: Fail-Closed Control", reference_cves=["CWE-636"], how_it_works="Bloqueio preventivo quando o motor semântico falha.", execution_anatomy="Indisponibilidade na inferência.", remediation_steps="Atualizar GEMINI_API_KEY no Cloud Run."), latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+        return SecurityVerdict(timestamp=ts, decision="BLOCK", risk_score=85, threat_category="FAIL_CLOSED", inspection_layer="FAIL_CLOSED_GUARD", extracted_tool=tool, reason=f"{err} (Bloqueio Fail-Closed)", mitigation="Definir GEMINI_API_KEY válida.", cve_analysis=CVEAnalysis(cwe_id="CWE-636: Fail-Closed Control", reference_cves=["CWE-636"], how_it_works="Bloqueio preventivo quando o motor semântico falha.", execution_anatomy="Sem resposta do provedor de IA.", remediation_steps="Exportar GEMINI_API_KEY válida antes de iniciar o uvicorn."), latency_ms=round((time.perf_counter() - t0) * 1000, 2))
     cve = data.get("cve_analysis") or {}
-    return SecurityVerdict(timestamp=ts, decision=data.get("decision", "BLOCK"), risk_score=int(data.get("risk_score", 90)), threat_category=data.get("threat_category", "RISK"), inspection_layer=f"L2_{engine}", extracted_tool=tool, reason=data.get("reason", ""), mitigation=data.get("mitigation", ""), cve_analysis=CVEAnalysis(cwe_id=cve.get("cwe_id", "N/A"), reference_cves=cve.get("reference_cves", ["Análise contextual"]), how_it_works=cve.get("how_it_works", ""), execution_anatomy=cve.get("execution_anatomy", ""), remediation_steps=cve.get("remediation_steps", "")), latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+    return SecurityVerdict(timestamp=ts, decision=data.get("decision", "BLOCK"), risk_score=int(data.get("risk_score", 90)), threat_category=data.get("threat_category", "RISK"), inspection_layer=f"L2_{engine}", extracted_tool=tool, reason=data.get("reason", ""), mitigation=data.get("mitigation", ""), cve_analysis=CVEAnalysis(cwe_id=cve.get("cwe_id", "N/A"), reference_cves=cve.get("reference_cves", ["Análise contextual"]), how_it_works=cve.get("how_it_works") or "Análise contextual de intenção vs ação.", execution_anatomy=cve.get("execution_anatomy") or "Inspeção semântica dos parâmetros.", remediation_steps=cve.get("remediation_steps") or "Aplicar princípio do privilégio mínimo."), latency_ms=round((time.perf_counter() - t0) * 1000, 2))
 
 @app.post("/v1/cve/analyze", response_model=CVEIntelResponse)
-def analyze_cve(req: CVEIntelRequest):
+def analyze_cve(req: CVEIntelRequest, x_api_key: Optional[str] = Header(default=None)):
     t0 = time.perf_counter()
     ts = now_utc()
-    prompt = f"""Você é um especialista em Segurança Ofensiva e AppSec. Analise os dados da CVE ou boletim abaixo e gere um guia técnico completo em português.
-Dados recebidos:
-{req.cve_input}
-
-Responda ESTRITAMENTE em JSON válido:
-{{
-  "cve_identifier": "Código da CVE (ex: CVE-2025-XXXX) ou título da vulnerabilidade",
-  "severity_and_cwe": "Severidade estimada/CVSS e CWE principal",
-  "what_it_is": "Explicação clara do que é a falha e quais sistemas/versões afeta",
-  "how_it_works": "Explicação técnica aprofundada de como a falha funciona internamente (Source -> Sink, fluxo de dados/memória/protocolo)",
-  "how_to_verify": "Passos práticos e comandos seguros/defensivos para verificar se um servidor ou código está vulnerável (checar versão, configurações, logs)",
-  "how_to_protect": "Procedimentos completos de remediação, patch, mitigação temporária e endurecimento Zero-Trust"
-}}"""
-    data, engine, err = call_gemini_json(prompt)
+    prompt = f"""Você é um especialista em Segurança Ofensiva e AppSec. Analise a CVE abaixo e gere um guia técnico completo em português.
+Dados: {req.cve_input}
+Responda ESTRITAMENTE em JSON com TODOS os 6 campos não vazios:
+{{"cve_identifier":"Código CVE ou título","severity_and_cwe":"CVSS e CWE","what_it_is":"Explicação detalhada do que é e sistemas afetados","how_it_works":"Explicação técnica obrigatória e detalhada de como a falha funciona internamente (Source -> Sink)","how_to_verify":"Passos e comandos defensivos para verificar vulnerabilidade","how_to_protect":"Passos completos de proteção, patch e hardening"}}"""
+    data, engine, err = call_llm_json(prompt, x_api_key)
     if not data:
-        return CVEIntelResponse(timestamp=ts, cve_identifier="Erro de Inferência", severity_and_cwe="N/A", what_it_is=f"Não foi possível consultar o motor de IA ({err[:120]}).", how_it_works="Configure GEMINI_API_KEY válida no ambiente.", how_to_verify="Verificar /health na API.", how_to_protect="Definir GEMINI_API_KEY.", engine_used="UNAVAILABLE", latency_ms=round((time.perf_counter() - t0) * 1000, 2))
-    return CVEIntelResponse(timestamp=ts, cve_identifier=data.get("cve_identifier", "CVE Analysis"), severity_and_cwe=data.get("severity_and_cwe", "CWE"), what_it_is=data.get("what_it_is", ""), how_it_works=data.get("how_it_works", ""), how_to_verify=data.get("how_to_verify", ""), how_to_protect=data.get("how_to_protect", ""), engine_used=engine, latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+        return CVEIntelResponse(timestamp=ts, cve_identifier="Erro na Chave API", severity_and_cwe="CWE-636", what_it_is=err, how_it_works="Verifique se a GEMINI_API_KEY exportada no terminal está válida.", how_to_verify="Execute curl -s [http://127.0.0.1:8099/health](http://127.0.0.1:8099/health)", how_to_protect="Exporte a chave correta e reinicie o uvicorn.", engine_used="UNAVAILABLE", latency_ms=round((time.perf_counter() - t0) * 1000, 2))
+    return CVEIntelResponse(
+        timestamp=ts,
+        cve_identifier=data.get("cve_identifier") or "CVE Analysis",
+        severity_and_cwe=data.get("severity_and_cwe") or "CWE",
+        what_it_is=data.get("what_it_is") or "Descrição indisponível.",
+        how_it_works=data.get("how_it_works") or "Fluxo técnico Source -> Sink não detalhado.",
+        how_to_verify=data.get("how_to_verify") or "Verificar versões instaladas e logs do serviço.",
+        how_to_protect=data.get("how_to_protect") or "Aplicar atualização oficial do fornecedor.",
+        engine_used=engine,
+        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+    )
