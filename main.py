@@ -141,29 +141,43 @@ def call_llm_json(prompt: str, override_key: Optional[str] = None) -> Tuple[Opti
 
     if key.startswith("gsk_"):
         try:
-            return call_openai_compat("[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)", key, "llama-3.3-70b-versatile", prompt), "GROQ (llama-3.3-70b)", ""
+            return call_openai_compat("https://api.groq.com/openai/v1/chat/completions", key, "llama-3.3-70b-versatile", prompt), "GROQ (llama-3.3-70b)", ""
         except Exception as e:
             return None, "UNAVAILABLE", f"Erro Groq: {str(e)[:120]}"
 
     if key.startswith("ghp_") or key.startswith("github_pat_"):
         try:
-            return call_openai_compat("[https://models.inference.ai.azure.com/chat/completions](https://models.inference.ai.azure.com/chat/completions)", key, "gpt-4o-mini", prompt), "GITHUB_MODELS (gpt-4o-mini)", ""
+            return call_openai_compat("https://models.inference.ai.azure.com/chat/completions", key, "gpt-4o-mini", prompt), "GITHUB_MODELS (gpt-4o-mini)", ""
         except Exception as e:
             return None, "UNAVAILABLE", f"Erro GitHub Models: {str(e)[:120]}"
 
     client = genai.Client(api_key=key)
+    models = [PRIMARY_MODEL, "gemini-flash-latest"]
+    try:
+        for lm in client.models.list():
+            name = lm.name.replace("models/", "")
+            if ("gemini-3" in name or "flash" in name or "gemma-3" in name) and not any(x in name for x in ["2.0", "2.5", "image", "tts", "audio", "lite-preview"]) and name not in models:
+                models.append(name)
+    except Exception:
+        pass
+
     errors = []
-    for m in list(dict.fromkeys([PRIMARY_MODEL, "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-2.5-flash"])):
-        try:
-            res = client.models.generate_content(
-                model=m,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.15),
-            )
-            return json.loads(res.text), f"GEMINI_API ({m})", ""
-        except Exception as e:
-            errors.append(f"{m}: {str(e)[:90]}")
-    return None, "UNAVAILABLE", " | ".join(errors[:2])
+    for m in models[:6]:
+        for attempt in range(2):
+            try:
+                cfg = types.GenerateContentConfig(temperature=0.15) if "gemma" in m else types.GenerateContentConfig(response_mime_type="application/json", temperature=0.15)
+                p = prompt + "\nRetorne APENAS o objeto JSON puro, sem blocos markdown." if "gemma" in m else prompt
+                res = client.models.generate_content(model=m, contents=p, config=cfg)
+                raw = res.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                return json.loads(raw), f"GEMINI_API ({m})", ""
+            except Exception as e:
+                err_str = str(e)
+                if ("503" in err_str or "429" in err_str) and attempt == 0:
+                    time.sleep(1.5)
+                    continue
+                errors.append(f"{m}: {err_str[:80]}")
+                break
+    return None, "UNAVAILABLE", " | ".join(errors[:3])
 
 def normalize_mcp(req: MCPToolCallRequest) -> Tuple[str, str, str, Dict[str, Any]]:
     if req.raw_mcp_payload is not None:
