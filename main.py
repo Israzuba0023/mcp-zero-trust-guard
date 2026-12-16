@@ -123,7 +123,7 @@ def call_gemini_json(prompt: str) -> Tuple[Optional[Dict[str, Any]], str, str]:
         c_key = genai.Client(api_key=GEMINI_API_KEY)
         for m in models:
             attempts.append(("AI_STUDIO_KEY", c_key, m))
-    if PROJECT_ID:
+    elif PROJECT_ID:
         for loc in dict.fromkeys([LOCATION, "global"]):
             c_vtx = genai.Client(vertexai=True, project=PROJECT_ID, location=loc)
             for m in models:
